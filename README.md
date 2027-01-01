@@ -9,7 +9,7 @@ Static verification of C++26 contracts with GCC 16 and Z3.
 ## Build
 
 Requires CMake 3.20+, GCC 16 with plugin headers, GMP headers and Z3 with C++
-headers. Project verification and the test suite also use Python 3.9+.
+headers. The verification driver requires Python 3.9+.
 
 ```sh
 cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-16
@@ -23,7 +23,7 @@ This example assumes a sibling checkout named `suture`.
 
 ```sh
 cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-../suture/build/suture -p build -Werror
+../suture/build/suture -p build --unverified=warn --violations=error --json=coverage.json
 ```
 
 With no arguments, Suture looks for `compile_commands.json` in the current
@@ -33,7 +33,24 @@ Generate any required headers before running the check.
 Suture checks each C++ entry in its recorded working directory, including
 different configurations of the same file. It imports include paths, macros
 and supported GCC flags, and uses its own GCC 16 in C++26 syntax-only mode.
-It skips other languages and leaves build outputs untouched.
+A first pass collects function summaries, then a second pass checks all units.
+Both use GCC's syntax-only mode. Flags such as `-freflection` come from the database.
+
+Project mode keeps unsupported constructs visible as warnings even with
+`-Werror` in the database. Both policy switches accept `warn` or `error` and
+leave unrelated GCC diagnostics alone. Use `--json` for JSON on stdout.
+Coverage groups repeated definitions by location and signature, keeping the
+worst outcome. Partial means at least one obligation was checked before an
+unsupported construct prevented a complete proof.
+
+Suture models scoped enums across their underlying range, scalar fields,
+simple accessors and selected GCC 16 library patterns for constant arrays,
+range lookups and `std::expected`. General aliasing, arbitrary library internals
+and reflection itself are outside the model. GCC evaluates compile-time data.
+
+To run the optional [Callosum regression](tests/callosum.py), configure Suture
+with `-DSUTURE_CALLOSUM_SOURCE=/path/to/project-callosum/src` before running
+`check`. The test uses temporary copies of the original lifecycle files.
 
 ## Verify a file
 

@@ -1,7 +1,10 @@
 import json
+import os
 import shlex
 import subprocess
 import sys
+import tempfile
+from collections import Counter
 from pathlib import Path
 
 
@@ -16,7 +19,9 @@ SKIP_VALUE = {
     "-Xassembler", "-Xlinker", "-target", "-include-pch", "-dependency-file",
 }
 LANGUAGE_FLAGS = (
-    "abi-version", "aligned-new", "char8_t", "charsets", "concepts", "coroutines",
+    "abi-version", "aligned-new", "char8_t", "charsets", "reflection", "modules", "concepts", "coroutines",
+    "access-control", "implicit-constexpr", "constexpr-cache-depth", "constexpr-depth",
+    "constexpr-loop-limit", "constexpr-ops-limit", "constexpr-fp-except", "modules-ts",
     "exceptions", "exec-charset", "extended-identifiers", "fast-math", "gnu-keywords",
     "input-charset", "ms-extensions", "openmp", "pack-struct", "permissive", "pic",
     "pie", "rtti", "short-enums", "short-wchar", "signed-char", "template-depth",
@@ -108,7 +113,7 @@ def compile_flags(entry, directory, source):
     return ["-x", language, *flags]
 
 
-def run(driver, args):
+def project(args, jobs):
     database = database_path(args)
     try:
         entries = json.loads(database.read_text(encoding="utf-8"))
@@ -131,15 +136,98 @@ def run(driver, args):
                 continue
             checked += 1
             print(f"[{index}/{len(entries)}] {source}", file=sys.stderr, flush=True)
-            result = subprocess.run([driver, *flags, *args, str(source)], cwd=directory)
-            if result.returncode:
-                failed += 1
+            jobs.append((directory, [*flags, *args, str(source)]))
         except (ValueError, OSError) as exc:
             print(f"suture: {database} entry {index}: {exc}", file=sys.stderr)
             failed += 1
-    print(f"suture: {checked} C++ entries checked, {failed} failed, {skipped} skipped", file=sys.stderr)
     if not checked:
         raise ValueError(f"no C++ translation units in {database}")
+    return failed, skipped
+
+
+def coverage(log, output):
+    keys = ("fully_verified", "partially_verified", "unsupported", "violated")
+    status, violations, reasons = {}, Counter(), set()
+    for line in log.read_text().splitlines():
+        function, outcome, count, *issues = line.split("\t")
+        status[function] = max(status.get(function, 0), keys.index(outcome))
+        violations[function] = max(violations[function], int(count))
+        reasons.update((function, issue) for issue in issues)
+    counts = Counter(status.values())
+    report = {"functions_analyzed": len(status)}
+    report.update({name: counts[i] for i, name in enumerate(keys)})
+    report["contract_violations"] = sum(violations.values())
+    reasons = Counter(issue for _, issue in sorted(reasons))
+    for key, value in report.items():
+        print(f"{key.replace('_', ' ').capitalize()}: {value}", file=sys.stderr)
+    report["unsupported_constructs"] = dict(reasons)
+    if reasons:
+        print("Unsupported constructs:", file=sys.stderr)
+        for reason, count in reasons.most_common():
+            print(f"  {reason}: {count}", file=sys.stderr)
+    if output:
+        report["functions"] = [
+            {"definition": name, "status": keys[status[name]], "violations": violations[name]}
+            for name in sorted(status)
+        ]
+        data = json.dumps(report, indent=2)
+        if output == "-":
+            print(data)
+        else:
+            Path(output).write_text(data + "\n")
+
+
+def run(driver, args):
+    env = os.environ.copy()
+    output = None
+    for option in args.copy():
+        name, _, value = option.partition("=")
+        if name in ("--unverified", "--violations"):
+            if value not in ("warn", "error"):
+                raise ValueError(f"{name} expects warn or error")
+            env["SUTURE_" + name[2:].upper()] = value
+        elif name == "--json":
+            output = value or "-"
+        else:
+            continue
+        args.remove(option)
+
+    jobs = []
+    batch = not args or args == ["-Werror"] or any(
+        a in ("-p", "--project", "--compile-commands") or a.startswith("--compile-commands=")
+        or Path(a).name == "compile_commands.json" for a in args)
+    if batch:
+        if "-Werror" not in args:
+            env.setdefault("SUTURE_UNVERIFIED", "warn")
+        if not args or args == ["-Werror"]:
+            args[:0] = ["-p", "."]
+        failed, skipped = project(args, jobs)
+    else:
+        failed = 0
+        jobs.append((Path.cwd(), args))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "coverage"
+        log.touch()
+        env["SUTURE_LOG"] = str(log)
+        env["SUTURE_INDEX"] = str(Path(tmp) / "index")
+        stdin = sys.stdin.buffer.read() if "-" in args else None
+        for phase in ("index", "verify"):
+            for directory, flags in jobs:
+                try:
+                    result = subprocess.run([driver, *flags], cwd=directory, input=stdin,
+                                            env=dict(env, SUTURE_PHASE=phase),
+                                            stderr=subprocess.DEVNULL if phase == "index" else None)
+                except OSError as exc:
+                    if phase == "verify":
+                        print(f"suture: {directory}: {exc}", file=sys.stderr)
+                        failed += 1
+                    continue
+                if phase == "verify" and result.returncode:
+                    failed += 1
+        if batch:
+            print(f"suture: {len(jobs)} C++ entries checked, {failed} failed, {skipped} skipped", file=sys.stderr)
+        coverage(log, output)
     return int(failed != 0)
 
 

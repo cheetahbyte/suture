@@ -33,16 +33,7 @@ set(driver "${CMAKE_CURRENT_BINARY_DIR}/suture")
 set(script_mode OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(GENERATE OUTPUT "${driver}" CONTENT
 "#!/bin/sh
-if [ \"$#\" -eq 0 ] || { [ \"$#\" -eq 1 ] && [ \"$1\" = -Werror ]; }; then
-  set -- -p . \"$@\"
-fi
-for arg do
-  case \"$arg\" in
-    -p|--project|--compile-commands|--compile-commands=*|compile_commands.json|*/compile_commands.json)
-      exec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/src/project.py\" \"${driver}-gcc\" \"$@\" ;;
-  esac
-done
-exec \"${driver}-gcc\" \"$@\"
+exec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/src/project.py\" \"${driver}-gcc\" \"$@\"
 " FILE_PERMISSIONS ${script_mode})
 
 file(GENERATE OUTPUT "${driver}-gcc" CONTENT
@@ -70,3 +61,10 @@ add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure
   DEPENDS suture VERBATIM USES_TERMINAL
 )
+
+add_test(NAME modern COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/modern.py" "${driver}")
+set(SUTURE_CALLOSUM_SOURCE "" CACHE PATH "Callosum directory containing core/run.cpp")
+if(SUTURE_CALLOSUM_SOURCE)
+  add_test(NAME callosum COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/callosum.py"
+           "${driver}" "${SUTURE_CALLOSUM_SOURCE}")
+endif()

@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <map>
 #include <optional>
 #include <set>
@@ -14,7 +18,9 @@
 #include "tree-iterator.h"
 #include "diagnostic-core.h"
 
+#include "diagnostic.h"
 #include "proof.hpp"
+#include "summary.hpp"
 #include "loop.hpp"
 
 int plugin_is_GPL_compatible;
@@ -39,11 +45,41 @@ struct State {
 };
 
 unsigned width(tree node) {
-    tree type = value_type(node);
-    if (!type || (TREE_CODE(type) != INTEGER_TYPE && TREE_CODE(type) != BOOLEAN_TYPE)
+    tree type = modeled_type(node);
+    if (type && TREE_CODE(type) == RECORD_TYPE && !TYPE_VOLATILE(type)) {
+        unsigned bits = 0;
+        for (tree field = TYPE_FIELDS(type); field; field = DECL_CHAIN(field)) {
+            if (TREE_CODE(field) != FIELD_DECL) continue;
+            if (DECL_BIT_FIELD(field) || DECL_ARTIFICIAL(field)
+                || TREE_CODE(TREE_TYPE(field)) == RECORD_TYPE)
+                throw Unsupported{location(node), "complex object layout"};
+            bits += width(field);
+        }
+        if (bits) return bits;
+    }
+    if (!type || (TREE_CODE(type) != ENUMERAL_TYPE && TREE_CODE(type) != INTEGER_TYPE && TREE_CODE(type) != BOOLEAN_TYPE)
         || TYPE_PRECISION(type) > 64 || TYPE_VOLATILE(type))
         throw Unsupported{location(node), "expected a non-volatile integer of at most 64 bits"};
     return TYPE_PRECISION(type);
+}
+
+unsigned offset(tree field) {
+    unsigned bits = 0;
+    for (tree f = TYPE_FIELDS(DECL_CONTEXT(field)); f; f = DECL_CHAIN(f)) {
+        if (f == field) return bits;
+        if (TREE_CODE(f) == FIELD_DECL) bits += width(f);
+    }
+    throw Unsupported{location(field), "unknown member"};
+}
+
+expr write_field(const expr &old, tree field, expr value) {
+    unsigned lo = offset(field), hi = lo + width(field);
+    unsigned size = old.get_sort().bv_size();
+    if (hi > size || value.get_sort().bv_size() != width(field))
+        throw Unsupported{location(field), "member layout mismatch"};
+    if (lo) value = z3::concat(value, old.extract(lo - 1, 0));
+    if (hi < size) value = z3::concat(old.extract(size - 1, hi), value);
+    return value.simplify();
 }
 
 const char *predicate(tree spec) {
@@ -82,7 +118,27 @@ void witness(location_t loc, const z3::model &model, tree decl, const expr &valu
     if (!DECL_NAME(decl))
         return;
     std::string number;
-    model.eval(z3::bv2int(value, !TYPE_UNSIGNED(value_type(decl))), true).is_numeral(number);
+    tree type = modeled_type(decl);
+    if (TREE_CODE(type) == RECORD_TYPE) {
+        for (tree field = TYPE_FIELDS(type); field; field = DECL_CHAIN(field)) {
+            if (TREE_CODE(field) != FIELD_DECL) continue;
+            unsigned lo = offset(field);
+            witness(loc, model, field, value.extract(lo + width(field) - 1, lo));
+        }
+        return;
+    }
+    model.eval(z3::bv2int(value, !TYPE_UNSIGNED(type)), true).is_numeral(number);
+    if (TREE_CODE(type) == ENUMERAL_TYPE) {
+        for (tree item = TYPE_VALUES(type); item; item = TREE_CHAIN(item)) {
+            tree c = TREE_VALUE(item);
+            if (TREE_CODE(c) == CONST_DECL) c = DECL_INITIAL(c);
+            if (c && TREE_PURPOSE(item) && TREE_CODE(TREE_PURPOSE(item)) == IDENTIFIER_NODE && TREE_CODE(c) == INTEGER_CST && tree_fits_shwi_p(c)
+                && std::to_string(tree_to_shwi(c)) == number) {
+                number += " (" + std::string(IDENTIFIER_POINTER(TREE_PURPOSE(item))) + ")";
+                break;
+            }
+        }
+    }
     inform(loc, "actual: %s = %s", IDENTIFIER_POINTER(DECL_NAME(decl)), number.c_str());
 }
 
@@ -92,6 +148,11 @@ class Verifier {
     z3::solver solver{ctx};
     Bindings inputs;
     unsigned serial = 0;
+    std::map<tree, tree> ranges;
+    unsigned violations = 0;
+    std::set<std::string> reasons;
+    unsigned obligations = 0;
+    std::vector<std::pair<expr, expr>> returns;
     bool complete = true;
     tree recursion_measure = nullptr;
     bool is_specification = annotated(function, "spec");
@@ -103,12 +164,14 @@ class Verifier {
     }
 
     void unverified(Unsupported issue) {
-        auto loc = issue.location ? issue.location : DECL_SOURCE_LOCATION(function);
+        auto loc = issue.location && !in_system_header_at(issue.location) ? issue.location : DECL_SOURCE_LOCATION(function);
         complete = false;
+        reasons.insert(issue.reason);
+        if (indexing) return;
         if (is_specification || is_lemma_definition)
             error_at(loc, "invalid proof helper: %s", issue.reason);
         else
-            warning_at(loc, 0, "unverified: %s", issue.reason);
+            diagnostic(loc, ("unverified: " + std::string(issue.reason)).c_str(), false);
     }
 
     void report_values(location_t loc, const State &s, tree spec, tree callee) {
@@ -133,6 +196,7 @@ class Verifier {
 
     void require(State &s, const expr &condition, location_t loc, const char *message,
                  tree spec = nullptr, tree callee = nullptr) {
+        ++obligations;
         expr failure = s.path && !condition;
         s.path = s.path && condition;
         if (s.mode == Mode::summary || s.mode == Mode::hypothesis || failure.simplify().is_false())
@@ -144,9 +208,10 @@ class Verifier {
         if (status != z3::unsat)
             complete = false;
         if (status == z3::unknown) {
-            warning_at(loc, 0, "unverified: %s (%s)", message, solver.reason_unknown().c_str());
+            unverified({loc, "solver unknown"});
         } else if (status == z3::sat) {
-            error_at(loc, "%s", message);
+            ++violations;
+            diagnostic(loc, message, true);
             if (spec)
                 inform(location(spec), "required: %s", predicate(spec));
             report_values(loc, s, spec, callee);
@@ -192,22 +257,171 @@ class Verifier {
             a = ctx.bv_val(1, width(node));
             b = boolean(truth(eval(TREE_OPERAND(node, 1), no)), width(node));
             break;
-        default:
-            a = eval(TREE_OPERAND(node, 1), yes);
-            b = eval(TREE_OPERAND(node, 2), no);
+        default: a = eval(TREE_OPERAND(node, 1), yes); b = eval(TREE_OPERAND(node, 2), no);
         }
         s.path = yes.path || no.path;
         return z3::ite(test, a, b);
+    }
+
+    expr find_row(tree node, State &s) {
+        auto data = elements(CALL_EXPR_ARG(node, 1));
+        tree projection = target(CALL_EXPR_ARG(node, 3));
+        if (TREE_CODE(projection) != PTRMEM_CST)
+            throw Unsupported{location(node), "range projection"};
+        tree field = PTRMEM_CST_MEMBER(projection);
+        tree type = TYPE_MAIN_VARIANT(DECL_CONTEXT(field));
+        if (tables.contains(type) && tables.at(type) != data)
+            throw Unsupported{location(node), "ambiguous lookup table"};
+        tables[type] = data;
+        expr key = eval(object(CALL_EXPR_ARG(node, 2)), s);
+        expr index = ctx.bv_val(0, 64);
+        for (unsigned i = CONSTRUCTOR_NELTS(data); i; --i) {
+            expr match = key == eval(column(element(data, i - 1), field), s);
+            index = z3::ite(match, ctx.bv_val(i, 64), index);
+        }
+        return index;
+    }
+
+    expr lookup(tree member, State &s, tree needle = nullptr) {
+        tree field = TREE_OPERAND(member, 1);
+        tree base = object(TREE_OPERAND(member, 0));
+        expr index = eval(base, s);
+        tree type = TYPE_MAIN_VARIANT(DECL_CONTEXT(field));
+        if (!tables.contains(type))
+            throw Unsupported{location(member), "unknown constant table"};
+        tree rows = tables.at(type);
+        expr value = ctx.bv_val(0, needle ? 1 : width(member));
+        expr key = needle ? eval(object(needle), s) : value;
+        for (unsigned i = 0; i < CONSTRUCTOR_NELTS(rows); ++i) {
+            tree cell = column(element(rows, i), field);
+            expr selected(ctx);
+            if (needle) {
+                tree count = element(element(cell, 1), 0);
+                if (!tree_fits_uhwi_p(count))
+                    throw Unsupported{location(member), "dynamic span length"};
+                expr found = ctx.bool_val(false);
+                if (tree_to_uhwi(count)) {
+                    tree items = elements(element(cell, 0));
+                    for (unsigned j = 0; j < tree_to_uhwi(count); ++j)
+                        found = found || key == eval(element(items, j), s);
+                }
+                selected = boolean(found);
+            } else {
+                selected = eval(cell, s);
+            }
+            value = z3::ite(index == ctx.bv_val(i + 1, 64), selected, value);
+        }
+        return value;
+    }
+
+    expr expected(tree node, State &s) {
+        tree init = TREE_CODE(node) == TARGET_EXPR ? TARGET_EXPR_INITIAL(node) : node;
+        if (TREE_CODE(init) == CALL_EXPR)
+            return eval(init, s);
+        if (TREE_CODE(init) == COMPOUND_EXPR)
+            init = TREE_OPERAND(init, 0);
+        if (TREE_CODE(init) == TARGET_EXPR)
+            return eval(init, s);
+        if (TREE_CODE(init) != AGGR_INIT_EXPR)
+            throw Unsupported{location(node), "expected initialization"};
+        tree p = DECL_ARGUMENTS(function);
+        expr payload = receiver(p) ? s.values.at(p) : ctx.bv_val(0, 1);
+        bool success = true;
+        if (aggr_init_expr_nargs(init) > 2 || !p)
+            throw Unsupported{location(node), "expected payload"};
+        if (aggr_init_expr_nargs(init) == 2) {
+            tree value = object(AGGR_INIT_EXPR_ARG(init, 1));
+            success = !standard(TREE_TYPE(value), "unexpected");
+            if (success)
+                payload = eval(value, s);
+            else if (!receiver(p))
+                payload = ctx.bv_val(0, width(p));
+        }
+        return z3::concat(ctx.bv_val(success ? 1 : 0, 1), payload);
+    }
+
+    expr at(tree array, tree offset, State &s) {
+        tree data = elements(array);
+        expr index = eval(offset, s);
+        unsigned size = CONSTRUCTOR_NELTS(data);
+        if (!size)
+            throw Unsupported{location(array), "empty array"};
+        require(s, z3::ult(index, (int)size), location(offset), "array index out of bounds");
+        expr result = eval(element(data, 0), s);
+        for (unsigned i = 1; i < size; ++i)
+            result = z3::ite(index == (int)i, eval(element(data, i), s), result);
+        return result;
     }
 
     expr eval(tree node, State &s) {
         if (!node || node == error_mark_node)
             throw Unsupported{UNKNOWN_LOCATION, "missing expression"};
         auto code = TREE_CODE(node);
+        if ((code == TARGET_EXPR || code == COMPOUND_EXPR) && standard(TREE_TYPE(node), "expected"))
+            return expected(node, s);
+        if (code == TARGET_EXPR)
+            return eval(TARGET_EXPR_INITIAL(node), s);
+        if (code == AGGR_INIT_EXPR) {
+            tree fn = object(AGGR_INIT_EXPR_FN(node));
+            std::vector<tree> args;
+            for (int i = 0; i < aggr_init_expr_nargs(node); ++i)
+                args.push_back(AGGR_INIT_EXPR_ARG(node, i));
+            return call(build_call_expr_loc_array(location(node), fn, args.size(), args.data()), s);
+        }
         if (code == CALL_EXPR)
             return call(node, s);
+        if (code == VAR_DECL && DECL_DECLARED_CONSTEXPR_P(node) && DECL_INITIAL(node) &&
+            TREE_CODE(DECL_INITIAL(node)) == INTEGER_CST)
+            return eval(DECL_INITIAL(node), s);
+        if (code == INDIRECT_REF && ranges.contains(object(node)) && s.values.contains(object(node)))
+            return s.values.at(object(node));
+        if (code == ARRAY_REF)
+            return at(TREE_OPERAND(node, 0), TREE_OPERAND(node, 1), s);
+        if (code == INDIRECT_REF && TREE_CODE(object(node)) == CALL_EXPR)
+            return eval(object(node), s);
+        if (code == VAR_DECL && s.values.contains(node) &&
+            (table_type(node) || standard(TREE_TYPE(node), "expected")))
+            return s.values.at(node);
+        if (code == COMPONENT_REF && tables.contains(TYPE_MAIN_VARIANT(DECL_CONTEXT(TREE_OPERAND(node, 1)))))
+            return lookup(node, s);
+        if (table_type(node) && TREE_CODE(TREE_TYPE(node)) == REFERENCE_TYPE &&
+            TREE_CODE(object(node)) == CALL_EXPR)
+            return eval(object(node), s);
+        if (table_type(node) && tables.contains(table_type(node))) {
+            if (code == INTEGER_CST && integer_zerop(node))
+                return ctx.bv_val(0, 64);
+            if (code == COND_EXPR)
+                return conditional(node, s);
+            if (object(node) != node)
+                return eval(object(node), s);
+        }
         unsigned bits = width(node);
         switch (code) {
+        case CONSTRUCTOR: {
+            if (TREE_CODE(TREE_TYPE(node)) != RECORD_TYPE)
+                throw Unsupported{location(node), "aggregate initialization"};
+            expr result = ctx.bv_val(0, bits);
+            unsigned i;
+            tree field, item;
+            FOR_EACH_CONSTRUCTOR_ELT(CONSTRUCTOR_ELTS(node), i, field, item) {
+                if (!field || TREE_CODE(field) != FIELD_DECL)
+                    throw Unsupported{location(node), "aggregate field"};
+                expr value = eval(item, s);
+                result = write_field(result, field, value);
+            }
+            return result;
+        }
+        case CONST_DECL:
+            return eval(DECL_INITIAL(node), s);
+        case COMPONENT_REF: {
+            tree field = TREE_OPERAND(node, 1);
+            tree base = object(TREE_OPERAND(node, 0));
+            if (s.values.contains(base)) {
+                unsigned lo = offset(field);
+                return s.values.at(base).extract(lo + bits - 1, lo);
+            }
+            throw Unsupported{location(node), "member access"};
+        }
         case INTEGER_CST:
             if (TREE_OVERFLOW(node))
                 throw Unsupported{location(node), "overflowed constant"};
@@ -220,6 +434,7 @@ class Verifier {
             if (annotated(node, "ghost") && s.mode != Mode::proof && s.mode != Mode::hypothesis) {
                 error_at(location(node), "ghost value escapes into runtime code");
                 complete = false;
+                ++violations;
             }
             [[fallthrough]];
         case PARM_DECL:
@@ -313,8 +528,8 @@ class Verifier {
             State next{entry.path, callee.values, Mode::predicate};
             expr after = eval(arg, next);
             callee.path = next.path;
-            expr smaller = TYPE_UNSIGNED(TREE_TYPE(arg)) ? z3::ult(after, before)
-                                                        : after >= 0 && after < before;
+            expr smaller =
+                TYPE_UNSIGNED(TREE_TYPE(arg)) ? z3::ult(after, before) : after >= 0 && after < before;
             require(callee, smaller, loc, "recursion measure does not decrease");
             return;
         }
@@ -322,10 +537,22 @@ class Verifier {
         if (!p)
             throw Unsupported{loc, "recursive call without a decreasing parameter"};
         expr before = inputs.at(p), after = callee.values.at(p);
-        expr smaller = TYPE_UNSIGNED(TREE_TYPE(p)) ? z3::ult(after, before)
-                                                  : after >= 0 && after < before;
+        expr smaller = TYPE_UNSIGNED(TREE_TYPE(p)) ? z3::ult(after, before) : after >= 0 && after < before;
         if (!implies(callee, smaller))
             throw Unsupported{loc, "recursive call does not provably decrease"};
+    }
+
+    expr instantiate(tree fn, const Bindings &args, const std::string &text) {
+        auto formula = ctx.parse_string(text.c_str());
+        expr value = formula[0].arg(1);
+        z3::expr_vector from(ctx), to(ctx);
+        unsigned i = 0;
+        for (tree p = DECL_ARGUMENTS(fn); p; p = DECL_CHAIN(p)) {
+            auto name = "v" + std::to_string(++i);
+            from.push_back(ctx.bv_const(name.c_str(), width(p)));
+            to.push_back(args.at(p));
+        }
+        return value.substitute(from, to);
     }
 
     expr call(tree node, State &s, bool standalone = false) {
@@ -334,8 +561,49 @@ class Verifier {
         auto loc = make_location(range.m_start, range);
         if (!fn || TREE_CODE(fn) != FUNCTION_DECL)
             throw Unsupported{loc, "indirect call"};
-        if (marker(node) == Marker::old
-            && (s.entry || s.mode == Mode::proof || s.mode == Mode::hypothesis)) {
+        if (DECL_DECLARED_CONSTEXPR_P(fn) && !DECL_HAS_CONTRACTS_P(fn) && !annotated(fn, "spec")) {
+            tree folded = maybe_constant_value(node);
+            if (folded && TREE_CODE(folded) == INTEGER_CST)
+                return eval(folded, s);
+        }
+        if (in_system_header_at(DECL_SOURCE_LOCATION(fn))) {
+            std::string name = signature(fn);
+            auto arg = [&](int i) { return object(CALL_EXPR_ARG(node, i)); };
+            if (name.find("std::to_underlying") != std::string::npos)
+                return eval(CALL_EXPR_ARG(node, 0), s);
+            if (name.find("std::ranges::__find_fn::operator()") != std::string::npos &&
+                call_expr_nargs(node) == 4)
+                return find_row(node, s);
+            if (name.find("std::ranges::__contains_fn::operator()") != std::string::npos &&
+                call_expr_nargs(node) >= 3 && TREE_CODE(arg(1)) == COMPONENT_REF)
+                return lookup(arg(1), s, CALL_EXPR_ARG(node, 2));
+            if (name.find("std::array<") != std::string::npos && call_expr_nargs(node)) {
+                if (name.find("::end(") != std::string::npos) {
+                    elements(arg(0));
+                    return ctx.bv_val(0, 64);
+                }
+                if (name.find("::operator[]") != std::string::npos && call_expr_nargs(node) == 2)
+                    return at(arg(0), CALL_EXPR_ARG(node, 1), s);
+            }
+            if (name.find("std::expected<") != std::string::npos && call_expr_nargs(node)) {
+                expr val = eval(arg(0), s);
+                unsigned tag = val.get_sort().bv_size() - 1;
+                if (name.find("operator bool") != std::string::npos)
+                    return val.extract(tag, tag);
+                if (name.find("operator*") != std::string::npos) {
+                    require(s, truth(val.extract(tag, tag)), loc, "empty expected dereference");
+                    return val.extract(tag - 1, 0);
+                }
+            }
+            if (decl_in_std_namespace_p(fn) && DECL_NAME(fn) &&
+                !strcmp(IDENTIFIER_POINTER(DECL_NAME(fn)), "move"))
+                return eval(arg(0), s);
+            if (name.find("std::terminate(") != std::string::npos) {
+                require(s, ctx.bool_val(false), loc, "reachable termination");
+                return ctx.bv_val(0, 1);
+            }
+        }
+        if (marker(node) == Marker::old && (s.entry || s.mode == Mode::proof || s.mode == Mode::hypothesis)) {
             bool assume = s.mode == Mode::hypothesis || s.mode == Mode::summary;
             State entry{s.path, s.entry ? *s.entry : inputs, assume ? Mode::summary : Mode::predicate};
             expr old = eval(CALL_EXPR_ARG(node, 0), entry);
@@ -344,23 +612,50 @@ class Verifier {
         }
         if (marker(node) != Marker::none)
             throw Unsupported{loc, "misplaced proof marker"};
+        auto summary = summaries.find(signature(fn));
+        bool known = summary != summaries.end() && !summary->second.empty();
+        bool ctor = DECL_CONSTRUCTOR_P(fn);
         bool is_spec = annotated(fn, "spec");
         bool is_lemma = annotated(fn, "lemma");
         if ((is_spec || is_lemma) && !verified_helpers.contains(DECL_UID(fn)))
             throw Unsupported{loc, "proof helper must be verified before use"};
-        if (!is_spec && (s.mode != Mode::body || is_specification || (is_lemma_definition && !is_lemma)))
+        if (s.mode != Mode::body && receiver(DECL_ARGUMENTS(fn)) &&
+            !TYPE_READONLY(TREE_TYPE(TREE_TYPE(DECL_ARGUMENTS(fn)))))
+            throw Unsupported{loc, "mutating receiver in predicate"};
+        if (!known && !is_spec &&
+            (s.mode != Mode::body || is_specification || (is_lemma_definition && !is_lemma)))
             throw Unsupported{loc, "only pure specification calls are allowed here"};
         if (fn == function && !recursion_measure && !DECL_HAS_CONTRACTS_P(fn))
             throw Unsupported{loc, "recursive call"};
 
+        tree self = nullptr, instance = nullptr;
         tree ref = nullptr, actual = nullptr;
         Bindings args;
         int i = 0;
         for (tree p = DECL_ARGUMENTS(fn); p; p = DECL_CHAIN(p)) {
             if (i >= call_expr_nargs(node))
                 throw Unsupported{loc, "missing argument"};
-            width(p);
             tree arg = CALL_EXPR_ARG(node, i);
+            if (standalone && !DECL_HAS_CONTRACTS_P(fn) &&
+                (standard(TREE_TYPE(p), "basic_string_view") || standard(TREE_TYPE(p), "string_view")) &&
+                TREE_CODE(arg) == TARGET_EXPR) {
+                tree init = TARGET_EXPR_INITIAL(arg);
+                if (TREE_CODE(init) == AGGR_INIT_EXPR && aggr_init_expr_nargs(init) == 2 &&
+                    TREE_CODE(object(AGGR_INIT_EXPR_ARG(init, 1))) == STRING_CST) {
+                    ++i;
+                    continue;
+                }
+            }
+            width(p);
+            if (receiver(p)) {
+                self = p;
+                instance = object(arg);
+                if (!ctor && !s.values.contains(instance))
+                    throw Unsupported{loc, "unknown receiver"};
+                args.emplace(p, ctor ? ctx.bv_val(0, width(p)) : s.values.at(instance));
+                ++i;
+                continue;
+            }
             if (TREE_CODE(TREE_TYPE(p)) == REFERENCE_TYPE) {
                 if (ref || !standalone || fn == function)
                     throw Unsupported{loc, "expected a standalone call with one integer reference"};
@@ -387,6 +682,24 @@ class Verifier {
             return result;
         }
         contracts(fn, callee, PRECONDITION_STMT, loc, nullptr, &args);
+        if (known && !ref) {
+            expr value = instantiate(fn, args, summary->second);
+            s.path = callee.path;
+            if (self && standard(TREE_TYPE(node),"expected") && !TYPE_READONLY(TREE_TYPE(TREE_TYPE(self))))
+                s.values.insert_or_assign(instance, value.extract(width(self)-1,0));
+            if (ctor && standalone)
+                s.values.insert_or_assign(instance, value);
+            return value;
+        }
+        if (ctor)
+            throw Unsupported{loc, "constructor without summary"};
+        if (self && !TYPE_READONLY(TREE_TYPE(TREE_TYPE(self)))) {
+            if (!standalone)
+                throw Unsupported{loc, "nested mutating call"};
+            auto after = fresh(self);
+            callee.values.insert_or_assign(self, after);
+            s.values.insert_or_assign(instance, after);
+        }
         if (fn == function)
             check_recursion(callee, loc);
         bool is_void = VOID_TYPE_P(TREE_TYPE(node));
@@ -534,6 +847,10 @@ class Verifier {
         State yes = s.assuming(test), no = s.assuming(!test);
         statement(THEN_CLAUSE(node), yes);
         statement(ELSE_CLAUSE(node), no);
+        merge(s, test, yes, no);
+    }
+
+    void merge(State &s, const expr &test, State &yes, State &no) {
         if (yes.path.is_false() || no.path.is_false()) {
             s = yes.path.is_false() ? std::move(no) : std::move(yes);
             return;
@@ -542,6 +859,51 @@ class Verifier {
         for (const auto &[decl, a] : yes.values) {
             if (auto b = no.values.find(decl); b != no.values.end())
                 s.values.insert_or_assign(decl, z3::ite(test, a, b->second));
+        }
+    }
+
+    void selection(tree node, State &s) {
+        tree body = SWITCH_STMT_BODY(node);
+        if (body && TREE_CODE(body) == BIND_EXPR) body = BIND_EXPR_BODY(body);
+        if (!body || TREE_CODE(body) != STATEMENT_LIST)
+            throw Unsupported{location(node), "switch body"};
+        expr value = eval(SWITCH_STMT_COND(node), s);
+        expr unmatched = ctx.bool_val(true);
+        std::map<tree, expr> guards;
+        for (auto it = tsi_start(body); !tsi_end_p(it); tsi_next(&it)) {
+            tree label = tsi_stmt(it);
+            if (TREE_CODE(label) != CASE_LABEL_EXPR || !CASE_LOW(label))
+                continue;
+            if (CASE_HIGH(label))
+                throw Unsupported{location(label), "case range"};
+            expr match = value == ctx.bv_val(static_cast<uint64_t>(TREE_INT_CST_LOW(CASE_LOW(label))),
+                                             value.get_sort().bv_size());
+            guards.emplace(label, match);
+            unmatched = unmatched && !match;
+        }
+        State initial = s, active = s.assuming(ctx.bool_val(false));
+        s = active;
+        bool fallback = false;
+        for (auto it = tsi_start(body); !tsi_end_p(it); tsi_next(&it)) {
+            tree stmt = tsi_stmt(it);
+            if (TREE_CODE(stmt) == CASE_LABEL_EXPR) {
+                fallback |= !CASE_LOW(stmt);
+                State incoming = initial.assuming(CASE_LOW(stmt) ? guards.at(stmt) : unmatched);
+                State prior = active;
+                merge(active, incoming.path, incoming, prior);
+            } else if (TREE_CODE(stmt) == BREAK_STMT) {
+                State prior = s;
+                merge(s, active.path, active, prior);
+                active = initial.assuming(ctx.bool_val(false));
+            } else {
+                statement(stmt, active);
+            }
+        }
+        State prior = s;
+        merge(s, active.path, active, prior);
+        if (!fallback) {
+            State rest = initial.assuming(unmatched), matched = s;
+            merge(s, rest.path, rest, matched);
         }
     }
 
@@ -557,12 +919,22 @@ class Verifier {
                 call(node, s, true);
             }
             return;
-        case VOID_CST:
-            return;
-        case FOR_STMT:
-        case WHILE_STMT:
-            loop(node, s);
-            return;
+        case VOID_CST: return;
+        case SWITCH_STMT: selection(node, s); return;
+        case FOR_STMT: {
+            tree cond = FOR_COND(node);
+            if (cond && TREE_CODE(cond) == NE_EXPR && ranges.contains(target(TREE_OPERAND(cond, 0)))) {
+                tree cursor = target(TREE_OPERAND(cond, 0));
+                tree data = ranges.at(cursor);
+                for (unsigned i = 0; i < CONSTRUCTOR_NELTS(data) && !s.path.is_false(); ++i) {
+                    s.values.insert_or_assign(cursor, eval(element(data, i), s));
+                    statement(FOR_BODY(node), s);
+                }
+                return;
+            }
+            [[fallthrough]];
+        }
+        case WHILE_STMT: loop(node, s); return;
         case BREAK_STMT:
         case CONTINUE_STMT:
             throw Unsupported{location(node), "break or continue in loop"};
@@ -592,6 +964,7 @@ class Verifier {
             tree value = return_value(node);
             if (value) {
                 expr result = eval(value, s);
+                returns.emplace_back(s.path, result);
                 auto loc = EXPR_LOCATION(value) ? EXPR_LOCATION(value) : location(node);
                 contracts(function, s, POSTCONDITION_STMT, loc, &result);
             } else {
@@ -604,11 +977,24 @@ class Verifier {
             tree var = DECL_EXPR_DECL(node);
             if (TREE_CODE(var) != VAR_DECL || TREE_STATIC(var) || DECL_EXTERNAL(var))
                 throw Unsupported{location(node), "expected an automatic local variable"};
-            width(var);
+            if (DECL_ARTIFICIAL(var) && DECL_NAME(var)) {
+                std::string_view name = IDENTIFIER_POINTER(DECL_NAME(var));
+                if (name == "__for_begin") {
+                    if (DECL_INITIAL(var))
+                        ranges[var] = elements(DECL_INITIAL(var));
+                    return;
+                }
+                if (name == "__for_range" || name == "__for_end")
+                    return;
+            }
+            if (DECL_DECLARED_CONSTEXPR_P(var) && standard(TREE_TYPE(var), "array"))
+                return;
+            if (!table_type(var) && !standard(TREE_TYPE(var), "expected"))
+                width(var);
             if (DECL_INITIAL(var)) {
                 tree init = DECL_INITIAL(var);
-                s.values.insert_or_assign(var, annotated(var, "ghost")
-                    ? proof_expression(init, s) : eval(init, s));
+                s.values.insert_or_assign(var, annotated(var, "ghost") ? proof_expression(init, s)
+                                                                       : eval(init, s));
             }
             return;
         }
@@ -626,15 +1012,41 @@ class Verifier {
         case PREDECREMENT_EXPR:
         case POSTDECREMENT_EXPR: {
             tree var = target(TREE_OPERAND(node, 0));
-            if (DECL_ARTIFICIAL(function) && TREE_CODE(node) == INIT_EXPR
-                && TREE_CODE(var) == VAR_DECL && TREE_STATIC(var)) {
+            if (TREE_CODE(var) == COMPONENT_REF) {
+                tree field = TREE_OPERAND(var, 1);
+                tree base = object(TREE_OPERAND(var, 0));
+                if (!s.values.contains(base) ||
+                    (TREE_CODE(node) != MODIFY_EXPR && TREE_CODE(node) != INIT_EXPR))
+                    throw Unsupported{location(node), "member assignment"};
+                expr old = s.values.at(base), value = eval(TREE_OPERAND(node, 1), s);
+                s.values.insert_or_assign(base, write_field(old, field, value));
+                return;
+            }
+            if (TREE_CODE(var) == VAR_DECL && DECL_ARTIFICIAL(var) && DECL_NAME(var)) {
+                std::string_view name = IDENTIFIER_POINTER(DECL_NAME(var));
+                if (name == "__for_end")
+                    return;
+                if (name == "__for_begin") {
+                    tree init = unwrap_statement(TREE_OPERAND(node, 1));
+                    if (TREE_CODE(init) != CALL_EXPR || call_expr_nargs(init) != 1)
+                        throw Unsupported{location(node), "range iterator"};
+                    tree range = object(CALL_EXPR_ARG(init, 0));
+                    if (TREE_CODE(range) != VAR_DECL || !DECL_INITIAL(range))
+                        throw Unsupported{location(node), "range object"};
+                    ranges[var] = elements(DECL_INITIAL(range));
+                    return;
+                }
+            }
+            if (DECL_ARTIFICIAL(function) && TREE_CODE(node) == INIT_EXPR && TREE_CODE(var) == VAR_DECL &&
+                TREE_STATIC(var)) {
                 eval(TREE_OPERAND(node, 1), s);
                 return;
             }
-            if ((TREE_CODE(var) != VAR_DECL && TREE_CODE(var) != PARM_DECL)
-                || DECL_CONTEXT(var) != function || TREE_STATIC(var))
+            if ((TREE_CODE(var) != VAR_DECL && TREE_CODE(var) != PARM_DECL) ||
+                DECL_CONTEXT(var) != function || TREE_STATIC(var))
                 throw Unsupported{location(node), "non-local assignment"};
-            width(var);
+            if (!table_type(var) && !standard(TREE_TYPE(var), "expected"))
+                width(var);
             bool ghost = annotated(var, "ghost");
             if (ghost && TREE_CODE(node) != INIT_EXPR)
                 throw Unsupported{location(node), "ghost snapshots are immutable"};
@@ -652,8 +1064,7 @@ class Verifier {
             s.values.insert_or_assign(var, value);
             return;
         }
-        default:
-            break;
+        default: break;
         }
         eval(node, s);
     }
@@ -670,17 +1081,39 @@ class Verifier {
         }
     }
 
-public:
+  public:
+    ~Verifier() {
+        if (indexing || !getenv("SUTURE_LOG"))
+            return;
+        auto file = DECL_SOURCE_FILE(function);
+        std::error_code ec;
+        auto path = std::filesystem::weakly_canonical(file ? file : "", ec);
+        std::string id = path.string() + ":" + std::to_string(DECL_SOURCE_LINE(function)) + ":" +
+                         decl_as_string(function, TFF_SCOPE | TFF_RETURN_TYPE);
+        std::replace_if(id.begin(), id.end(), [](char c) { return c == '\t' || c == '\n'; }, ' ');
+        std::ofstream log(getenv("SUTURE_LOG"), std::ios::app);
+        log << id << '\t'
+            << (violations    ? "violated"
+                : complete    ? "fully_verified"
+                : obligations ? "partially_verified"
+                              : "unsupported")
+            << '\t' << violations;
+        for (auto &reason : reasons)
+            log << '\t' << reason;
+        log << '\n';
+    }
+
     explicit Verifier(tree fn) : function(fn) {}
 
     void run() {
         solver.set("timeout", 2000u);
         try {
             auto loc = DECL_SOURCE_LOCATION(function);
-            if (is_specification && (is_lemma_definition || !DECL_DECLARED_CONSTEXPR_P(function) || !spec_body(function)
-                         || DECL_HAS_CONTRACTS_P(function)))
+            if (is_specification && (is_lemma_definition || !DECL_DECLARED_CONSTEXPR_P(function) ||
+                                     !spec_body(function) || DECL_HAS_CONTRACTS_P(function)))
                 throw Unsupported{loc, "spec requires a constexpr function with one return expression"};
-            if (is_lemma_definition && (!VOID_TYPE_P(TREE_TYPE(TREE_TYPE(function))) || !DECL_HAS_CONTRACTS_P(function)))
+            if (is_lemma_definition &&
+                (!VOID_TYPE_P(TREE_TYPE(TREE_TYPE(function))) || !DECL_HAS_CONTRACTS_P(function)))
                 throw Unsupported{loc, "lemma requires a void function with a contract"};
             bool reference = false;
             for (tree p = DECL_ARGUMENTS(function); p; p = DECL_CHAIN(p)) {
@@ -703,6 +1136,18 @@ public:
                 else if (solver.check(1, &s.path) != z3::unsat)
                     unverified({DECL_SOURCE_LOCATION(function), "possible missing return"});
             }
+            if (indexing && complete && serial == inputs.size() && !DECL_HAS_CONTRACTS_P(function)) {
+                tree p = DECL_ARGUMENTS(function);
+                if (DECL_CONSTRUCTOR_P(function) && p && s.values.contains(p)
+                    && !z3::eq(s.values.at(p), inputs.at(p)))
+                    publish(function, s.values.at(p));
+                else if (!returns.empty() && (!receiver(p) || TYPE_READONLY(TREE_TYPE(TREE_TYPE(p))) || standard(TREE_TYPE(TREE_TYPE(function)), "expected")) ) {
+                    expr result = returns.back().second;
+                    for (auto &[path, value] : returns)
+                        result = z3::ite(path, value, result);
+                    publish(function, result);
+                }
+            }
             if (complete && (is_specification || is_lemma_definition))
                 verified_helpers.insert(DECL_UID(function));
         } catch (Unsupported issue) {
@@ -713,6 +1158,7 @@ public:
 
 void verify(void *data, void *) {
     auto fn = static_cast<tree>(data);
+    if (DECL_IMMEDIATE_FUNCTION_P(fn) || DECL_CLONED_FUNCTION_P(fn)) return;
     if (!DECL_SAVED_TREE(fn) || in_system_header_at(DECL_SOURCE_LOCATION(fn)))
         return;
     if (DECL_ARTIFICIAL(fn)) {
@@ -732,6 +1178,7 @@ void verify(void *data, void *) {
 int plugin_init(plugin_name_args *info, plugin_gcc_version *version) {
     if (!plugin_default_version_check(version, &gcc_version))
         return 1;
+    load_index();
     register_callback(info->base_name, PLUGIN_ATTRIBUTES, register_proof_attributes, nullptr);
     register_callback(info->base_name, PLUGIN_PRE_GENERICIZE, verify, nullptr);
     return 0;

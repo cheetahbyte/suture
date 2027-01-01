@@ -44,6 +44,11 @@ struct Loop {
             *walk = 0;
         switch (TREE_CODE(*node)) {
         case CALL_EXPR:
+            if (tree fn = get_callee_fndecl(*node); fn && call_expr_nargs(*node)) {
+                tree p = DECL_ARGUMENTS(fn);
+                if (receiver(p) && !TYPE_READONLY(TREE_TYPE(TREE_TYPE(p))))
+                    static_cast<Loop *>(data)->modified.insert(object(CALL_EXPR_ARG(*node, 0)));
+            }
             for (int i = 0; i < call_expr_nargs(*node); ++i) {
                 tree arg = CALL_EXPR_ARG(*node, i);
                 if (TREE_CODE(TREE_TYPE(arg)) == REFERENCE_TYPE)
@@ -55,9 +60,13 @@ struct Loop {
         case PREINCREMENT_EXPR:
         case POSTINCREMENT_EXPR:
         case PREDECREMENT_EXPR:
-        case POSTDECREMENT_EXPR:
-            static_cast<Loop *>(data)->modified.insert(target(TREE_OPERAND(*node, 0)));
+        case POSTDECREMENT_EXPR: {
+            tree var = target(TREE_OPERAND(*node, 0));
+            if (TREE_CODE(var) == COMPONENT_REF)
+                var = object(TREE_OPERAND(var, 0));
+            static_cast<Loop *>(data)->modified.insert(var);
             break;
+        }
         default:
             break;
         }
