@@ -66,7 +66,7 @@ expect 'error: contract assertion violation'
 expected_status=0
 count=4
 check -x c++ - <<'CPP'
-int loop(int x) { while (x > 0) --x; return x; }
+int loop(int x) { do { --x; } while (x > 0); return x; }
 int recur(int x) { return recur(x); }
 int pointer(int *x) { return *x; }
 int shifted(int x) { return x << 1; }
@@ -79,6 +79,93 @@ expect 'warning: unverified: lshift_expr'
 expected_status=1
 count=1
 check -Werror -x c++ - <<'CPP'
-int loop(int x) { while (x > 0) --x; return x; }
+int loop(int x) { do { --x; } while (x > 0); return x; }
 CPP
 expect 'error: unverified: loop'
+
+count=5
+check -x c++ - <<'CPP'
+#include <suture/proof.hpp>
+void entry(int n) {
+    int i = 0;
+    while (i < n) {
+        SUTURE_INVARIANT(i > 0);
+        ++i;
+    }
+}
+void step(int n) {
+    int i = 0;
+    while (i < n) {
+        SUTURE_INVARIANT(i == 0);
+        ++i;
+    }
+}
+void progress(int n) {
+    int i = 0;
+    while (i < n) {
+        SUTURE_DECREASES(i);
+        ++i;
+    }
+}
+void negative(int n) {
+    while (n > 0) {
+        SUTURE_DECREASES(-n);
+        --n;
+    }
+}
+int recurse(const int n) pre (n >= 0) post (r: r == 1) {
+    if (n == 0) return 1;
+    return recurse(n - 1) + 1;
+}
+CPP
+expect 'error: loop invariant fails on entry'
+expect 'error: loop invariant not preserved'
+expect 'error: loop measure does not decrease'
+expect 'error: negative loop measure'
+expect 'error: postcondition violation'
+
+count=6
+check -x c++ - <<'CPP'
+#include <suture/proof.hpp>
+SUTURE_SPEC constexpr bool positive(int x) { return x > 0; }
+int checked(int x) pre (positive(x)) { return x; }
+int invalid() { return checked(0); }
+int leaked(int x) { SUTURE_GHOST(snapshot, x); return snapshot; }
+void stale(int x) pre (x > 0) { --x; SUTURE_ASSERT(x == proof::old(x)); }
+SUTURE_SPEC constexpr int impure(int x) { return ++x; }
+SUTURE_PROOF([[proof::lemma]] void false_lemma(const int x) post (x > 0) {})
+void ghost(int x) pre (x > 0) { SUTURE_GHOST(before, x); --x; SUTURE_ASSERT(x == before); }
+CPP
+expect 'error: precondition violation'
+expect 'error: ghost value escapes into runtime code'
+expect 'error: proof assertion violation'
+expect 'error: invalid proof helper'
+expect 'error: postcondition violation'
+
+count=1
+check -Werror -x c++ - <<'CPP'
+int f(const int n) pre (n >= 0) post (r: r == 1) { return f(n); }
+CPP
+expect 'error: unverified: recursive call does not provably decrease'
+
+check -x c++ - <<'CPP'
+#include <suture/proof.hpp>
+int stuck(const int n) pre (n >= 0) post (r: r == 1) {
+    SUTURE_DECREASES(n);
+    return stuck(n);
+}
+CPP
+expect 'error: recursion measure does not decrease'
+
+check -x c++ - <<'CPP'
+#include <suture/proof.hpp>
+int wrong(const int n) pre (n >= 0 && n <= 100) post (r: r == 2 * n) {
+    int result = 0;
+    for (int i = 0; i < n; ++i) {
+        SUTURE_INVARIANT(result == 2 * i);
+        result += 1;
+    }
+    return result;
+}
+CPP
+expect 'error: loop invariant not preserved'

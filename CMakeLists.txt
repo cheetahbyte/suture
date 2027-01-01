@@ -33,19 +33,21 @@ set(driver "${CMAKE_CURRENT_BINARY_DIR}/suture")
 file(GENERATE OUTPUT "${driver}" CONTENT
 "#!/bin/sh
 exec \"${CMAKE_CXX_COMPILER}\" -std=c++26 -fcontracts -fcontract-evaluation-semantic=ignore \\
-  -fsyntax-only \"-fplugin=$<TARGET_FILE:suture>\" \"$@\"
+  -DSUTURE_VERIFY=1 -I\"${CMAKE_CURRENT_SOURCE_DIR}/include\" -fsyntax-only \"-fplugin=$<TARGET_FILE:suture>\" \"$@\"
 " FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 
 add_custom_target(verify
-  COMMAND "${driver}" -Werror examples/checked.cpp
+  COMMAND "${driver}" -Werror examples/checked.cpp examples/proof.cpp
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" DEPENDS suture VERBATIM
 )
 
 enable_testing()
 add_test(NAME example COMMAND "${driver}" -Werror "${CMAKE_CURRENT_SOURCE_DIR}/examples/checked.cpp")
 add_test(NAME valid COMMAND "${driver}" -Werror "${CMAKE_CURRENT_SOURCE_DIR}/tests/valid.cpp")
+add_test(NAME proof COMMAND "${driver}" -Werror "${CMAKE_CURRENT_SOURCE_DIR}/tests/proof.cpp")
+add_test(NAME no-overhead COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/no-overhead.sh" "${CMAKE_CXX_COMPILER}")
 add_test(NAME diagnostics COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics.sh" "${driver}")
-set_tests_properties(diagnostics PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(diagnostics no-overhead PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure

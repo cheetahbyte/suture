@@ -18,8 +18,77 @@ cmake --build build --target check
 ```
 
 Das Target `check` baut das Plugin und führt die Tests aus. Das Target
-`verify` prüft nur das gültige Beispiel mit `-Werror`. Eigene Dateien,
+`verify` prüft die beiden gültigen Beispiele mit `-Werror`. Eigene Dateien,
 Include-Pfade und Präprozessor-Definitionen gehen direkt an `./build/suture`.
+
+## Optionale Beweishilfen
+
+Suture prüft einfache Zählschleifen und direkte Rekursion auch ohne zusätzliche
+Annotationen. Beispiele dafür stehen in [tests/valid.cpp](tests/valid.cpp).
+Wenn der Zusammenhang zwischen Variablen fehlt, kannst du ihn mit
+[`<suture/proof.hpp>`](include/suture/proof.hpp) angeben.
+
+```cpp
+#include <suture/proof.hpp>
+
+int count_to(const int n)
+    pre (n >= 0)
+    post (result: result == n)
+{
+    int i = 0;
+    while (i < n) {
+        SUTURE_INVARIANT(i >= 0);
+        SUTURE_INVARIANT(i <= n);
+        SUTURE_DECREASES(n - i);
+        ++i;
+    }
+    return i;
+}
+```
+
+Schreibe die Schleifenhinweise ganz an den Anfang des Schleifenkörpers.
+Suture prüft jede Invariante beim Eintritt (auch bei null Durchläufen) und
+nach einem beliebigen Durchlauf einschließlich des Updates einer
+`for`-Schleife. Am Ausgang gelten die Invarianten und die negierte
+Schleifenbedingung. Das Terminierungsmaß muss nichtnegativ bleiben und
+bei jedem Schritt strikt abnehmen.
+
+| Syntax | Verwendung |
+| --- | --- |
+| `SUTURE_INVARIANT(expr)` | Behauptung am Schleifenkopf |
+| `SUTURE_DECREASES(expr)` | Terminierungsmaß der Schleife oder als erste Anweisung einer direkt rekursiven Funktion |
+| `SUTURE_ASSERT(expr)` | Statische Beweispflicht an dieser Stelle |
+| `SUTURE_GHOST(name, expr)` | Unveränderliche Kopie eines Werts an dieser Stelle, nur für Beweise |
+| `proof::old(expr)` | Ausdruck über Parametern beim Funktionseintritt, in Beweisausdrücken und Nachbedingungen |
+| `SUTURE_SPEC` | Markiert eine reine `constexpr`-Funktion mit einem einzelnen Rückgabeausdruck |
+| `SUTURE_PROOF(...)` | Umschließt ganze Beweisdeklarationen oder Anweisungen, etwa ein `[[proof::lemma]]` und seine Aufrufe |
+
+[examples/proof.cpp](examples/proof.cpp) zeigt die Kombination mit einem
+Kontostand, einer Spezifikationsfunktion und einem Lemma. Ein Lemma ist
+eine `void`-Funktion mit Vertrag. Suture prüft seinen Körper vor der ersten
+Verwendung. Am Aufruf müssen die Vorbedingungen gelten. Danach darf Suture
+die Nachbedingungen verwenden. Spezifikationsfunktionen und Lemmata müssen
+vor ihrer Verwendung im selben Übersetzungsmodul definiert sein.
+
+### Normaler Build
+
+```sh
+./build/suture -Werror examples/proof.cpp
+g++-16 -Iinclude -std=c++26 -fcontracts -fcontract-evaluation-semantic=ignore \
+  -c examples/proof.cpp -o build/proof.o
+```
+
+Nur der Prüftreiber setzt `SUTURE_VERIFY`. Im normalen Build entfernt der
+Präprozessor die Beweisanweisungen samt Argumenten und Ghost-Initialisierern.
+Die Funktion hinter `SUTURE_SPEC` bleibt als gewöhnliche `constexpr`-Funktion
+verfügbar. Für native C++-Verträge entscheidet die GCC-Auswertungssemantik,
+ob sie zur Laufzeit ausgeführt werden. Der Test `no-overhead` vergleicht die
+Objektdateien eines Beispiels mit und ohne Beweishilfen bei `-O0` und `-O2`.
+
+Die direkte Syntax wie `proof::invariant(i >= 0);` oder
+`[[proof::ghost]] const auto start = i;` gehört in `SUTURE_PROOF(...)`.
+Ein Attribut allein entfernt keine Initialisierung. Verwende den Block nur
+für Beweiscode, da sein kompletter Inhalt im normalen Build entfällt.
 
 ## Gegenbeispiele
 
@@ -58,12 +127,21 @@ Nachbedingung 0 verlangt. Das gültige Beispiel begrenzt `x` auf
 - Vertragsverletzungen, vorzeichenbehafteter Überlauf und Division durch null
   sind Compilerfehler. Nach einer Verletzung prüft Suture nur die Pfade weiter,
   auf denen die bisher geprüften Bedingungen gelten.
-- Schleifen, direkte Rekursion, Zeiger, Heap-Zugriffe und weitere unbekannte
-  Ausdrücke führen zu einer Warnung mit `unverified`. Die Analyse des betroffenen
+- Bei `while` und `for` mit einem einfachen Vergleich (`i < n` oder `i > n`)
+  kann Suture Grenzen und lineare Beziehungen zwischen Zählern mit konstanten
+  Schritten ableiten. Es prüft, dass die Beziehungen erhalten bleiben. Bei
+  direkter Rekursion verwendet es den Funktionsvertrag und prüft ohne explizites
+  Maß die Abnahme des ersten ganzzahligen Parameters im nichtnegativen Bereich.
+- Suture unterstützt eine Ganzzahlreferenz pro Funktion und eigenständige
+  Aufrufe mit einem solchen Argument. `do-while`, `break`, `continue`, mehrere
+  potenziell überlappende Referenzen, Zeiger und Heap-Zugriffe liegen außerhalb
+  des unterstützten Bereichs.
+- Unbekannte Ausdrücke und fehlende Schleifen- oder Terminierungsbeweise
+  erzeugen eine Warnung mit `unverified`. Die Analyse des betroffenen
   Pfads endet dort. Auch eine ergebnislose Z3-Abfrage (Zeitlimit 2 Sekunden)
   erzeugt eine Warnung. Mit `./build/suture -Werror DATEI.cpp` brechen auch
   Warnungen die Prüfung ab.
 - Der Prototyp analysiert die von GCC bereitgestellten Funktionskörper außerhalb
   von Systemheadern. Bereits von GCC weggefaltete Aufrufe, etwa in konstanten
-  globalen Initialisierungen, können fehlen. Suture prüft keine Terminierung
-  und löst keine Aufrufzyklen über mehrere Funktionen auf.
+  globalen Initialisierungen, können fehlen. Gegenseitige Rekursion und die
+  verfügbare Stackgröße werden nicht geprüft.

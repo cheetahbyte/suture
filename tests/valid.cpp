@@ -68,3 +68,35 @@ int from_declaration(int x) pre (x > 0);
 int from_declaration(int y) {
     return positive(y);
 }
+
+int count_to(const int n) pre (n >= 0) post (r: r == n) {
+    int i = 0;
+    while (i < n)
+        ++i;
+    return i;
+}
+
+int countdown(int n) pre (n >= 0) post (r: r == 0) {
+    while (n > 0)
+        --n;
+    return n;
+}
+
+int twice(const int n)
+    pre (n >= 0 && n <= INT_MAX / 2)
+    post (r: r == 2 * n)
+{
+    int result = 0;
+    for (int i = 0; i < n; ++i)
+        result += 2;
+    return result;
+}
+
+int recursive_twice(const int n)
+    pre (n >= 0 && n <= INT_MAX / 2)
+    post (r: r == 2 * n)
+{
+    if (n == 0)
+        return 0;
+    return recursive_twice(n - 1) + 2;
+}
