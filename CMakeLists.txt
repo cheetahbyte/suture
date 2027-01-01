@@ -30,11 +30,26 @@ if(APPLE)
 endif()
 
 set(driver "${CMAKE_CURRENT_BINARY_DIR}/suture")
+set(script_mode OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(GENERATE OUTPUT "${driver}" CONTENT
+"#!/bin/sh
+if [ \"$#\" -eq 0 ] || { [ \"$#\" -eq 1 ] && [ \"$1\" = -Werror ]; }; then
+  set -- -p . \"$@\"
+fi
+for arg do
+  case \"$arg\" in
+    -p|--project|--compile-commands|--compile-commands=*|compile_commands.json|*/compile_commands.json)
+      exec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/src/project.py\" \"${driver}-gcc\" \"$@\" ;;
+  esac
+done
+exec \"${driver}-gcc\" \"$@\"
+" FILE_PERMISSIONS ${script_mode})
+
+file(GENERATE OUTPUT "${driver}-gcc" CONTENT
 "#!/bin/sh
 exec \"${CMAKE_CXX_COMPILER}\" -std=c++26 -fcontracts -fcontract-evaluation-semantic=ignore \\
   -DSUTURE_VERIFY=1 -I\"${CMAKE_CURRENT_SOURCE_DIR}/include\" -fsyntax-only \"-fplugin=$<TARGET_FILE:suture>\" \"$@\"
-" FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+" FILE_PERMISSIONS ${script_mode})
 
 add_custom_target(verify
   COMMAND "${driver}" -Werror examples/checked.cpp examples/proof.cpp
@@ -42,6 +57,8 @@ add_custom_target(verify
 )
 
 enable_testing()
+add_test(NAME project COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/project.py"
+    "${driver}" "${CMAKE_COMMAND}" "${CMAKE_CXX_COMPILER}")
 add_test(NAME example COMMAND "${driver}" -Werror "${CMAKE_CURRENT_SOURCE_DIR}/examples/checked.cpp")
 add_test(NAME valid COMMAND "${driver}" -Werror "${CMAKE_CURRENT_SOURCE_DIR}/tests/valid.cpp")
 add_test(NAME proof COMMAND "${driver}" -Werror "${CMAKE_CURRENT_SOURCE_DIR}/tests/proof.cpp")
