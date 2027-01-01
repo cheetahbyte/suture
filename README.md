@@ -33,8 +33,8 @@ Generate any required headers before running the check.
 Suture checks each C++ entry in its recorded working directory, including
 different configurations of the same file. It imports include paths, macros
 and supported GCC flags, and uses its own GCC 16 in C++26 syntax-only mode.
-A first pass collects function summaries, then a second pass checks all units.
-Both use GCC's syntax-only mode. Flags such as `-freflection` come from the database.
+Suture collects function summaries before checking all units. It retries
+indexing when constructors are defined later. Flags such as `-freflection` come from the database.
 
 Project mode keeps unsupported constructs visible as warnings even with
 `-Werror` in the database. Both policy switches accept `warn` or `error` and
@@ -44,9 +44,13 @@ worst outcome. Partial means at least one obligation was checked before an
 unsupported construct prevented a complete proof.
 
 Suture models scoped enums across their underlying range, scalar fields,
-simple accessors and selected GCC 16 library patterns for constant arrays,
-range lookups and `std::expected`. General aliasing, arbitrary library internals
-and reflection itself are outside the model. GCC evaluates compile-time data.
+simple accessors and selected GCC 16 library patterns for constant arrays
+and range lookups. GCC evaluates compile-time data.
+Suture tracks the active value or error of `std::expected`, including `void`
+success, comparisons and checked access. It models `std::string_view` as bytes
+for equality, length and emptiness. Arbitrary union aliasing, pointer lifetimes
+and user-defined payload comparisons remain outside the model.
+JSON reports include unsupported types and field paths per function.
 
 To run the optional [Callosum regression](tests/callosum.py), configure Suture
 with `-DSUTURE_CALLOSUM_SOURCE=/path/to/project-callosum/src` before running

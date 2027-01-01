@@ -42,7 +42,7 @@ void load_index() {
 void publish(tree fn, const z3::expr &value) {
     auto key = signature(fn);
     z3::solver solver(value.ctx());
-    solver.add(value.ctx().bv_const("result", value.get_sort().bv_size()) == value.simplify());
+    solver.add(value.ctx().constant("result", value.get_sort()) == value.simplify());
     auto text = solver.to_smt2();
     summaries[key] = text;
     std::ofstream(getenv("SUTURE_INDEX"), std::ios::app)

@@ -147,17 +147,17 @@ def project(args, jobs):
 
 def coverage(log, output):
     keys = ("fully_verified", "partially_verified", "unsupported", "violated")
-    status, violations, reasons = {}, Counter(), set()
+    status, violations, issues_by_function = {}, Counter(), {}
     for line in log.read_text().splitlines():
         function, outcome, count, *issues = line.split("\t")
         status[function] = max(status.get(function, 0), keys.index(outcome))
         violations[function] = max(violations[function], int(count))
-        reasons.update((function, issue) for issue in issues)
+        issues_by_function.setdefault(function, set()).update(issues)
     counts = Counter(status.values())
     report = {"functions_analyzed": len(status)}
     report.update({name: counts[i] for i, name in enumerate(keys)})
     report["contract_violations"] = sum(violations.values())
-    reasons = Counter(issue for _, issue in sorted(reasons))
+    reasons = Counter(issue for issues in issues_by_function.values() for issue in sorted(issues))
     for key, value in report.items():
         print(f"{key.replace('_', ' ').capitalize()}: {value}", file=sys.stderr)
     report["unsupported_constructs"] = dict(reasons)
@@ -167,7 +167,8 @@ def coverage(log, output):
             print(f"  {reason}: {count}", file=sys.stderr)
     if output:
         report["functions"] = [
-            {"definition": name, "status": keys[status[name]], "violations": violations[name]}
+            {"definition": name, "status": keys[status[name]], "violations": violations[name],
+             "unsupported_constructs": sorted(issues_by_function[name])}
             for name in sorted(status)
         ]
         data = json.dumps(report, indent=2)
@@ -212,12 +213,19 @@ def run(driver, args):
         env["SUTURE_LOG"] = str(log)
         env["SUTURE_INDEX"] = str(Path(tmp) / "index")
         stdin = sys.stdin.buffer.read() if "-" in args else None
-        for phase in ("index", "verify"):
-            for directory, flags in jobs:
+        retry = set()
+        for phase in ("index", "resolve", "verify"):
+            for index, (directory, flags) in enumerate(jobs):
+                if phase == "resolve" and index not in retry:
+                    continue
+                marker = Path(tmp) / str(index)
                 try:
                     result = subprocess.run([driver, *flags], cwd=directory, input=stdin,
-                                            env=dict(env, SUTURE_PHASE=phase),
-                                            stderr=subprocess.DEVNULL if phase == "index" else None)
+                                            env=dict(env, SUTURE_PHASE="verify" if phase == "verify" else "index",
+                                                     SUTURE_RETRY=str(marker)),
+                                            stderr=None if phase == "verify" else subprocess.DEVNULL)
+                    if marker.exists():
+                        retry.add(index)
                 except OSError as exc:
                     if phase == "verify":
                         print(f"suture: {directory}: {exc}", file=sys.stderr)

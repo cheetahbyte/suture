@@ -1,5 +1,7 @@
 #include <array>
+#include <expected>
 #include <meta>
+#include <string_view>
 #include <utility>
 
 enum class Phase : unsigned char { idle, active, stopped };
@@ -59,4 +61,58 @@ void exercise() {
     session.advance(active);
     session.advance(stopped);
     contract_assert(session.phase() == stopped);
+}
+
+using Result = std::expected<int, short>;
+using Status = std::expected<void, short>;
+
+Result nonzero(int n) {
+    if (n == 0)
+        return std::unexpected(short(-1));
+    return n;
+}
+
+void outcomes(int n, short error) {
+    Result value(n);
+    Result failure = std::unexpected(error);
+    contract_assert(value == n && failure != value);
+    contract_assert(failure == std::unexpected(error));
+    contract_assert(failure.error() == error);
+    contract_assert(value.value() == *value);
+    contract_assert(nonzero(0) == std::unexpected(-1));
+    contract_assert(nonzero(3) == 3);
+    Result stored = std::unexpected(short(2));
+    contract_assert(stored.error() == 2);
+    stored = 7;
+    contract_assert(stored == Result(7));
+    stored = std::unexpected(short(3));
+    contract_assert(stored != std::unexpected(2));
+    Status ok{};
+    Status bad = std::unexpected(short(2));
+    contract_assert(ok.has_value() && !bad && bad != ok);
+    contract_assert(bad == std::unexpected(short(2)));
+}
+
+void compare(const Result& a, Result b) pre (a == b) {
+    if (a)
+        contract_assert(*a == *b);
+    else
+        contract_assert(a.error() == b.error());
+}
+
+void views(std::string_view a, std::string_view b) {
+    contract_assert(a.size() == a.length());
+    contract_assert(a.empty() == (a.length() == 0));
+    if (a == b)
+        contract_assert(a.size() == b.size());
+    std::string_view empty;
+    std::string_view bytes{"a\0b", 3};
+    std::string_view prefix("abcdef", 3);
+    contract_assert(empty.empty());
+    contract_assert(bytes.size() == 3 && bytes != "a");
+    contract_assert(prefix == "abc" && prefix != "xyz");
+}
+
+std::string_view greeting() post (result: result == "hello") {
+    return "hello";
 }

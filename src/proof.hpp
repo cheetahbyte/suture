@@ -7,7 +7,7 @@ namespace {
 
 struct Unsupported {
     location_t location;
-    const char *reason;
+    std::string reason;
 };
 
 location_t location(tree node) {

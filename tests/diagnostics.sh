@@ -73,7 +73,7 @@ int shifted(int x) { return x << 1; }
 CPP
 expect 'warning: unverified: loop'
 expect 'warning: unverified: recursive call'
-expect 'warning: unverified: expected a non-volatile integer'
+expect 'warning: unverified: unsupported pointer (x: int*)'
 expect 'warning: unverified: lshift_expr'
 
 expected_status=1

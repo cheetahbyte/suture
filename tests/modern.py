@@ -49,3 +49,25 @@ int partial(int x) { contract_assert(x == x); return x << 1; }
     _, diagnostics = verify(unsupported + "int g(int unused){return 1;}",
                             "--unverified=warn", "-Wunused-parameter", status=1)
     assert "unused parameter" in diagnostics and "warning: unverified" in diagnostics
+
+    report, diagnostics = verify("""
+#include <expected>
+#include <string_view>
+void mismatch() { std::string_view a = "cat"; contract_assert(a == "dog"); }
+void invalid() { std::expected<int,int> x(7); contract_assert(x.error() == 7); }
+void missing() { std::expected<int,int> x = std::unexpected(7); contract_assert(*x == 7); }
+void wrong() { std::expected<void,int> x = std::unexpected(7); contract_assert(x == std::unexpected(9)); }
+""", status=1)
+    assert report["contract_violations"] == 4, diagnostics
+    assert "expected error accessed on success" in diagnostics
+    assert "empty expected dereference" in diagnostics
+
+    report, diagnostics = verify("""
+struct Request { const char *path; };
+void inspect(Request request) {}
+void load(char **argv) {}
+""")
+    assert "Request::path" in diagnostics and "const char*" in diagnostics
+    assert "argv: char**" in diagnostics
+    inspect = next(f for f in report["functions"] if "inspect(" in f["definition"])
+    assert "Request::path" in inspect["unsupported_constructs"][0]
